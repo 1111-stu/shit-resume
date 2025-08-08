@@ -1,14 +1,5 @@
-import { generateText } from "ai"
-import { ollama } from "@ai-sdk/ollama"
+import { Ollama } from "ollama"
 import { fallbackSarcasticReviewMd } from "@/lib/fallback-ai"
-
-async function tryOllama(prompt: string, model: string, baseURL: string) {
-  const { text } = await generateText({
-    model: ollama(model, { baseURL }),
-    prompt,
-  })
-  return text
-}
 
 export async function POST(req: Request) {
   try {
@@ -47,15 +38,42 @@ export async function POST(req: Request) {
     ].join("\n")
 
     try {
-      const out = await tryOllama(prompt, m, base)
-      return new Response(JSON.stringify({ output: out }), {
-        headers: { "Content-Type": "application/json" },
+      const client = new Ollama({ host: base })
+      const iterator = await client.generate({ model: m, prompt, stream: true })
+      const encoder = new TextEncoder()
+      const stream = new ReadableStream<Uint8Array>({
+        async start(controller) {
+          try {
+            for await (const part of iterator as any) {
+              const chunk = (part?.response as string) ?? ""
+              if (chunk) controller.enqueue(encoder.encode(chunk))
+            }
+            controller.close()
+          } catch (e) {
+            const out = fallbackSarcasticReviewMd(text)
+            controller.enqueue(encoder.encode(out))
+            controller.close()
+          }
+        },
+      })
+
+      return new Response(stream, {
+        headers: { "Content-Type": "text/markdown; charset=utf-8" },
       })
     } catch (e) {
-      // 预览环境/网络失败时，使用本地 fallback
+      const encoder = new TextEncoder()
       const out = fallbackSarcasticReviewMd(text)
-      return new Response(JSON.stringify({ output: out }), {
-        headers: { "Content-Type": "application/json", "x-fallback": "1" },
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode(out))
+          controller.close()
+        },
+      })
+      return new Response(stream, {
+        headers: {
+          "Content-Type": "text/markdown; charset=utf-8",
+          "x-fallback": "1",
+        },
       })
     }
   } catch (err: unknown) {

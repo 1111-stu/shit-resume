@@ -1,14 +1,5 @@
-import { generateText } from "ai"
-import { ollama } from "@ai-sdk/ollama"
+import { Ollama } from "ollama"
 import { fallbackShitResume } from "@/lib/fallback-ai"
-
-async function tryOllama(prompt: string, model: string, baseURL: string) {
-  const { text } = await generateText({
-    model: ollama(model, { baseURL }),
-    prompt,
-  })
-  return text
-}
 
 export async function POST(req: Request) {
   try {
@@ -39,15 +30,46 @@ export async function POST(req: Request) {
       "```",
     ].join("\n")
 
+    // 优先尝试走 Ollama 流式输出
     try {
-      const out = await tryOllama(prompt, m, base)
-      return new Response(JSON.stringify({ output: out }), {
-        headers: { "Content-Type": "application/json" },
+      const client = new Ollama({ host: base })
+      const iterator = await client.generate({ model: m, prompt, stream: true })
+      const encoder = new TextEncoder()
+      const stream = new ReadableStream<Uint8Array>({
+        async start(controller) {
+          try {
+            for await (const part of iterator as any) {
+              const chunk = (part?.response as string) ?? ""
+              if (chunk) controller.enqueue(encoder.encode(chunk))
+            }
+            controller.close()
+          } catch (e) {
+            // 如果在流过程中失败，则直接切换为本地兜底一次性写完
+            const out = fallbackShitResume(text)
+            controller.enqueue(encoder.encode(out))
+            controller.close()
+          }
+        },
+      })
+
+      return new Response(stream, {
+        headers: { "Content-Type": "text/plain; charset=utf-8" },
       })
     } catch (e) {
+      // 无法连接模型时，改为本地兜底，但依然以流的形式返回
+      const encoder = new TextEncoder()
       const out = fallbackShitResume(text)
-      return new Response(JSON.stringify({ output: out }), {
-        headers: { "Content-Type": "application/json", "x-fallback": "1" },
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode(out))
+          controller.close()
+        },
+      })
+      return new Response(stream, {
+        headers: {
+          "Content-Type": "text/plain; charset=utf-8",
+          "x-fallback": "1",
+        },
       })
     }
   } catch (err: unknown) {
